@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Knee MRI viewer</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{background:#0b0d10;color:#c7ced6;font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;display:flex;flex-direction:column;overflow:hidden}
+header{display:flex;align-items:center;gap:14px;padding:10px 14px;border-bottom:1px solid #1e242c;flex-wrap:wrap}
+.brand{font-weight:500;color:#eef2f6;letter-spacing:.2px}
+.study{color:#6d7885;font-size:12px}
+.tabs{display:flex;gap:6px;margin-left:auto;flex-wrap:wrap}
+.tab{background:#141a21;border:1px solid #232b35;color:#9aa5b1;border-radius:7px;padding:6px 11px;cursor:pointer;font:inherit;font-size:12.5px;white-space:nowrap}
+.tab:hover{border-color:#36414e;color:#d4dbe3}
+.tab[aria-pressed="true"]{background:#1d4ed8;border-color:#2563eb;color:#fff}
+main{flex:1;position:relative;overflow:hidden;background:#000;min-height:0}
+canvas{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:crosshair;touch-action:none}
+.ov{position:absolute;font-size:12px;line-height:1.45;color:#8e9aa7;pointer-events:none;text-shadow:0 1px 3px #000;font-variant-numeric:tabular-nums}
+.tl{top:10px;left:12px}.tr{top:10px;right:12px;text-align:right}
+.bl{bottom:10px;left:12px}.br{bottom:10px;right:12px;text-align:right}
+.ov b{color:#dde4ec;font-weight:500}
+footer{display:flex;align-items:center;gap:12px;padding:10px 14px;border-top:1px solid #1e242c;flex-wrap:wrap}
+input[type=range]{flex:1;min-width:160px;accent-color:#2563eb}
+.btn{background:#141a21;border:1px solid #232b35;color:#9aa5b1;border-radius:7px;padding:6px 11px;cursor:pointer;font:inherit;font-size:12.5px}
+.btn:hover{border-color:#36414e;color:#d4dbe3}
+.btn[aria-pressed="true"]{background:#1d4ed8;border-color:#2563eb;color:#fff}
+.idx{min-width:74px;text-align:center;color:#dde4ec;font-variant-numeric:tabular-nums}
+.hint{width:100%;color:#5c6672;font-size:11.5px;border-top:1px solid #161c23;padding-top:8px}
+kbd{background:#161d25;border:1px solid #273039;border-radius:4px;padding:0 4px;font:inherit;font-size:11px;color:#8e9aa7}
+#load{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#6d7885;font-size:13px;background:#000;z-index:5}
+</style>
+</head>
+<body>
+<header>
+  <span class="brand">Knee MRI</span>
+  <span class="study" id="study"></span>
+  <div class="tabs" id="tabs"></div>
+</header>
+<main id="stage">
+  <canvas id="cv"></canvas>
+  <div class="ov tl" id="ovtl"></div>
+  <div class="ov tr" id="ovtr"></div>
+  <div class="ov bl" id="ovbl"></div>
+  <div class="ov br" id="ovbr"></div>
+  <div id="load">Loading study…</div>
+</main>
+<footer>
+  <button class="btn" id="play" title="Play/pause (Space)">▶</button>
+  <input type="range" id="slider" min="0" max="0" value="0">
+  <span class="idx" id="idx">–</span>
+  <button class="btn" id="measure" aria-pressed="false" title="Measure (M)">Measure</button>
+  <button class="btn" id="invert" aria-pressed="false" title="Invert (I)">Invert</button>
+  <button class="btn" id="reset" title="Reset (R)">Reset</button>
+  <div class="hint">
+    <kbd>wheel</kbd> scroll slices · <kbd>drag</kbd> brightness/contrast · <kbd>shift+drag</kbd> pan ·
+    <kbd>ctrl+wheel</kbd> zoom · <kbd>←</kbd><kbd>→</kbd> slices · <kbd>M</kbd> measure · <kbd>I</kbd> invert · <kbd>R</kbd> reset
+  </div>
+</footer>
+<script>
+const cv=document.getElementById('cv'),ctx=cv.getContext('2d',{alpha:false});
+const off=document.createElement('canvas'),octx=off.getContext('2d',{willReadFrequently:true});
+let man=null,S=null,si=0,ii=0,wc=128,ww=255,zoom=1,panx=0,pany=0,inv=false;
+let gray=new Map(),imgs=new Map(),pts=[],measuring=false,timer=null;
+
+function fit(){const r=cv.getBoundingClientRect(),d=window.devicePixelRatio||1;
+  cv.width=Math.max(1,Math.round(r.width*d));cv.height=Math.max(1,Math.round(r.height*d));draw();}
+
+function key(s,n){return s.num+'/'+n}
+
+function loadImg(ser,sl){const k=key(ser,sl.n);
+  if(imgs.has(k))return imgs.get(k);
+  const p=new Promise(res=>{const im=new Image();im.onload=()=>res(im);im.onerror=()=>res(null);im.src=sl.f;});
+  imgs.set(k,p);return p;}
+
+async function getGray(ser,sl){const k=key(ser,sl.n);
+  if(gray.has(k))return gray.get(k);
+  const im=await loadImg(ser,sl); if(!im)return null;
+  off.width=ser.cols;off.height=ser.rows;
+  octx.drawImage(im,0,0,ser.cols,ser.rows);
+  const d=octx.getImageData(0,0,ser.cols,ser.rows).data;
+  const g=new Uint8ClampedArray(ser.cols*ser.rows);
+  for(let i=0,j=0;i<g.length;i++,j+=4)g[i]=d[j];
+  gray.set(k,g);return g;}
+
+function lut(sl){const t=new Uint8ClampedArray(256),lo=sl.lo,hi=sl.hi,sp=(hi-lo)/255,a=wc-ww/2;
+  for(let v=0;v<256;v++){let o=((lo+v*sp)-a)/ww*255;o=o<0?0:o>255?255:o;t[v]=inv?255-o:o;}
+  return t;}
+
+async function draw(){
+  if(!S){return;} const sl=S.slices[ii]; if(!sl)return;
+  ctx.fillStyle='#000';ctx.fillRect(0,0,cv.width,cv.height);
+  const g=await getGray(S,sl); if(!g){return;}
+  const t=lut(sl),W=S.cols,H=S.rows,img=octx.createImageData(W,H),p=img.data;
+  for(let i=0,j=0;i<g.length;i++,j+=4){const v=t[g[i]];p[j]=p[j+1]=p[j+2]=v;p[j+3]=255;}
+  off.width=W;off.height=H;octx.putImageData(img,0,0);
+  const d=window.devicePixelRatio||1,base=Math.min(cv.width/W,cv.height/H),sc=base*zoom;
+  const dw=W*sc,dh=H*sc,dx=(cv.width-dw)/2+panx*d,dy=(cv.height-dh)/2+pany*d;
+  ctx.imageSmoothingEnabled=zoom<4;ctx.drawImage(off,dx,dy,dw,dh);
+  if(pts.length){ctx.strokeStyle='#38bdf8';ctx.fillStyle='#38bdf8';ctx.lineWidth=1.5*d;
+    ctx.beginPath();
+    pts.forEach((pt,k)=>{const x=dx+pt.x*sc,y=dy+pt.y*sc;k?ctx.lineTo(x,y):ctx.moveTo(x,y);});
+    ctx.stroke();
+    pts.forEach(pt=>{ctx.beginPath();ctx.arc(dx+pt.x*sc,dy+pt.y*sc,3.5*d,0,7);ctx.fill();});
+    if(pts.length===2){const a=pts[0],b=pts[1];
+      const mm=Math.hypot((b.x-a.x)*S.px[1],(b.y-a.y)*S.px[0]);
+      ctx.font=(13*d)+'px system-ui';ctx.fillStyle='#38bdf8';
+      ctx.fillText(mm.toFixed(1)+' mm',dx+(a.x+b.x)/2*sc+8*d,dy+(a.y+b.y)/2*sc-8*d);}}
+  info(sl);}
+
+function info(sl){
+  document.getElementById('ovtl').innerHTML=
+    '<b>'+S.desc+'</b><br>Series '+S.num+' · '+S.slices.length+' slices<br>'+
+    S.thick+' mm slice · TR '+S.tr+' / TE '+S.te;
+  document.getElementById('ovtr').innerHTML=
+    'Slice <b>'+(ii+1)+' / '+S.slices.length+'</b><br>pos '+sl.loc.toFixed(1)+' mm';
+  document.getElementById('ovbl').innerHTML=
+    'W <b>'+Math.round(ww)+'</b> &nbsp; L <b>'+Math.round(wc)+'</b><br>zoom '+zoom.toFixed(2)+'×'+(inv?'<br>inverted':'');
+  document.getElementById('ovbr').innerHTML=
+    (measuring?'<b>measure: click two points</b><br>':'')+S.px[0].toFixed(3)+' mm/px';
+  document.getElementById('idx').textContent=(ii+1)+' / '+S.slices.length;
+  document.getElementById('slider').value=ii;}
+
+function setSeries(n){
+  S=man.series.find(s=>s.num===n);si=n;ii=Math.floor(S.slices.length/2);
+  document.getElementById('slider').max=S.slices.length-1;
+  resetView();
+  [...document.querySelectorAll('.tab')].forEach(b=>b.setAttribute('aria-pressed',b.dataset.n==n));
+  S.slices.forEach(sl=>loadImg(S,sl));
+  draw();}
+
+function resetView(){const sl=S.slices[ii];wc=sl.wc;ww=sl.ww;zoom=1;panx=pany=0;inv=false;pts=[];
+  document.getElementById('invert').setAttribute('aria-pressed','false');draw();}
+
+function go(d){if(!S)return;ii=Math.max(0,Math.min(S.slices.length-1,ii+d));pts=[];draw();}
+
+function toImg(e){const r=cv.getBoundingClientRect(),d=window.devicePixelRatio||1;
+  const base=Math.min(cv.width/S.cols,cv.height/S.rows),sc=base*zoom;
+  const dx=(cv.width-S.cols*sc)/2+panx*d,dy=(cv.height-S.rows*sc)/2+pany*d;
+  return{x:((e.clientX-r.left)*d-dx)/sc,y:((e.clientY-r.top)*d-dy)/sc};}
+
+let drag=null;
+cv.addEventListener('pointerdown',e=>{if(!S)return;cv.setPointerCapture(e.pointerId);
+  if(measuring){const p=toImg(e);if(pts.length>=2)pts=[];pts.push(p);draw();return;}
+  drag={x:e.clientX,y:e.clientY,wc,ww,px:panx,py:pany,pan:e.shiftKey||e.button===1};});
+cv.addEventListener('pointermove',e=>{if(!drag||!S)return;
+  const dx=e.clientX-drag.x,dy=e.clientY-drag.y;
+  if(drag.pan){panx=drag.px+dx;pany=drag.py+dy;}
+  else{ww=Math.max(1,drag.ww+dx*(drag.ww/200||1));wc=drag.wc+dy*(drag.ww/200||1);}
+  draw();});
+addEventListener('pointerup',()=>drag=null);
+cv.addEventListener('wheel',e=>{e.preventDefault();if(!S)return;
+  if(e.ctrlKey||e.metaKey){zoom=Math.max(.25,Math.min(12,zoom*(e.deltaY<0?1.12:1/1.12)));draw();}
+  else go(e.deltaY>0?1:-1);},{passive:false});
+cv.addEventListener('contextmenu',e=>e.preventDefault());
+addEventListener('keydown',e=>{if(!S)return;const k=e.key.toLowerCase();
+  if(k==='arrowright'||k==='arrowdown'){go(1);e.preventDefault();}
+  else if(k==='arrowleft'||k==='arrowup'){go(-1);e.preventDefault();}
+  else if(k==='r')resetView(); else if(k==='i')document.getElementById('invert').click();
+  else if(k==='m')document.getElementById('measure').click();
+  else if(k===' '){document.getElementById('play').click();e.preventDefault();}});
+document.getElementById('slider').addEventListener('input',e=>{ii=+e.target.value;pts=[];draw();});
+document.getElementById('reset').onclick=resetView;
+document.getElementById('invert').onclick=function(){inv=!inv;this.setAttribute('aria-pressed',inv);draw();};
+document.getElementById('measure').onclick=function(){measuring=!measuring;this.setAttribute('aria-pressed',measuring);
+  cv.style.cursor=measuring?'cell':'crosshair';if(!measuring)pts=[];draw();};
+document.getElementById('play').onclick=function(){
+  if(timer){clearInterval(timer);timer=null;this.textContent='▶';return;}
+  this.textContent='❚❚';timer=setInterval(()=>{ii=(ii+1)%S.slices.length;pts=[];draw();},110);};
+addEventListener('resize',fit);
+
+fetch('manifest.json').then(r=>r.json()).then(m=>{
+  man=m;
+  const t=m.study, side={L:'Left',R:'Right'}[t.side]||t.side||'';
+  document.getElementById('study').textContent=
+    [side,(t.bodyPart||'').toLowerCase()].filter(Boolean).join(' ')+' · '+
+    (t.date?t.date.slice(6,8)+'.'+t.date.slice(4,6)+'.'+t.date.slice(0,4):'')+
+    (t.tesla?' · '+t.tesla+' T':'');
+  const tabs=document.getElementById('tabs');
+  const nice={sag:'Sagittal',cor:'Coronal',tra:'Axial'};
+  m.series.forEach(s=>{const b=document.createElement('button');b.className='tab';b.dataset.n=s.num;
+    const pl=s.desc.includes('sag')?'sag':s.desc.includes('cor')?'cor':'tra';
+    b.textContent=nice[pl]+(s.desc.startsWith('t1')?' T1':' PD')+' ('+s.slices.length+')';
+    b.onclick=()=>setSeries(s.num);tabs.appendChild(b);});
+  document.getElementById('load').remove();
+  setSeries(m.series[0].num);fit();});
+</script>
+</body>
+</html>
